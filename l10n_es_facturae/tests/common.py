@@ -4,6 +4,7 @@
 
 import base64
 from datetime import timedelta
+from decimal import Decimal
 from unittest import mock
 
 import xmlsig
@@ -565,11 +566,19 @@ class CommonTest(TestL10nEsAeatCertificateBase, TestL10nEsAeatModBase):
             subtotal,
         )
         self.assertEqual(
-            facturae_xml.xpath("//TaxesOutputs//TaxableBase/TotalAmount")[0].text,
+            facturae_xml.xpath(
+                "/fe:Facturae/Invoices/Invoice/TaxesOutputs/Tax/"
+                "TaxableBase/TotalAmount",
+                namespaces={"fe": self.fe},
+            )[0].text,
             base,
         )
         self.assertEqual(
-            facturae_xml.xpath("//TaxesOutputs//TaxAmount/TotalAmount")[0].text,
+            facturae_xml.xpath(
+                "/fe:Facturae/Invoices/Invoice/TaxesOutputs/Tax/TaxAmount/"
+                "TotalAmount",
+                namespaces={"fe": self.fe},
+            )[0].text,
             tax,
         )
         if discount:
@@ -658,6 +667,125 @@ class CommonTest(TestL10nEsAeatCertificateBase, TestL10nEsAeatModBase):
         )
         self.assertAlmostEqual(move.invoice_line_ids.price_unit, 190.314, 4)
         self._check_amounts(move, *self.first_check_amount)
+
+    def _create_rounding_move(self, tax, line_values):
+        return self.env["account.move"].create(
+            {
+                "partner_id": self.partner.id,
+                "journal_id": self.sale_journal.id,
+                "invoice_date": "2016-03-12",
+                "payment_mode_id": self.payment_mode.id,
+                "move_type": "out_invoice",
+                "invoice_line_ids": [
+                    (
+                        0,
+                        0,
+                        {
+                            "product_id": self.product.id,
+                            "name": "Producto de prueba",
+                            "tax_ids": [(6, 0, tax.ids)],
+                            **values,
+                        },
+                    )
+                    for values in line_values
+                ],
+            }
+        )
+
+    def _get_tax_amounts(self, facturae_xml):
+        namespaces = {"fe": self.fe}
+        invoice_tax = facturae_xml.xpath(
+            "/fe:Facturae/Invoices/Invoice/TaxesOutputs/Tax/TaxAmount/TotalAmount",
+            namespaces=namespaces,
+        )
+        total_tax = facturae_xml.xpath(
+            "/fe:Facturae/Invoices/Invoice/InvoiceTotals/TotalTaxOutputs",
+            namespaces=namespaces,
+        )
+        line_taxes = facturae_xml.xpath(
+            "/fe:Facturae/Invoices/Invoice/Items/InvoiceLine/TaxesOutputs/Tax/"
+            "TaxAmount/TotalAmount",
+            namespaces=namespaces,
+        )
+        return (
+            Decimal(invoice_tax[0].text),
+            Decimal(total_tax[0].text),
+            [Decimal(node.text) for node in line_taxes],
+        )
+
+    def test_tax_rounding_is_consistent_at_all_levels(self):
+        self._activate_certificate(self.certificate_password)
+        for rounding_method in ("round_per_line", "round_globally"):
+            with self.subTest(rounding_method=rounding_method):
+                self.company.tax_calculation_rounding_method = rounding_method
+                move = self._create_rounding_move(
+                    self.tax, [{"quantity": 1, "price_unit": 1757.50}]
+                )
+                move.action_post()
+                move.name = f"2999/{rounding_method}"
+                facturae_xml = self._create_facturae_file(move)
+                invoice_tax, total_tax, line_taxes = self._get_tax_amounts(
+                    facturae_xml
+                )
+                expected = Decimal("369.08")
+                self.assertEqual(invoice_tax, expected)
+                self.assertEqual(total_tax, expected)
+                self.assertEqual(line_taxes, [expected])
+                equivalent_paths = (
+                    "/fe:Facturae/Invoices/Invoice/TaxesOutputs/Tax/TaxAmount/"
+                    "EquivalentInEuros",
+                    "/fe:Facturae/Invoices/Invoice/Items/InvoiceLine/"
+                    "TaxesOutputs/Tax/TaxAmount/EquivalentInEuros",
+                )
+                for path in equivalent_paths:
+                    equivalent = facturae_xml.xpath(
+                        path, namespaces={"fe": self.fe}
+                    )[0]
+                    self.assertEqual(Decimal(equivalent.text), expected)
+                if move.get_facturae_version() == "3_2_2":
+                    amount_paths = (
+                        "/fe:Facturae/Invoices/Invoice/TaxesOutputs/Tax/"
+                        "TaxAmount/TotalAmount",
+                        "/fe:Facturae/Invoices/Invoice/InvoiceTotals/"
+                        "TotalTaxOutputs",
+                        "/fe:Facturae/Invoices/Invoice/Items/InvoiceLine/"
+                        "TaxesOutputs/Tax/TaxAmount/TotalAmount",
+                    )
+                    self.assertEqual(
+                        [
+                            facturae_xml.xpath(
+                                path, namespaces={"fe": self.fe}
+                            )[0].text
+                            for path in amount_paths
+                        ],
+                        ["369.08000000"] * 3,
+                    )
+
+    def test_tax_rounding_distribution_is_consistent(self):
+        self._activate_certificate(self.certificate_password)
+        tax = self.tax.copy({"name": "Impuesto de prueba 23 %", "amount": 23})
+        line_values = [
+            {"quantity": 12.12, "price_unit": 12.12},
+            {"quantity": 12.12, "price_unit": 12.12},
+        ]
+        expectations = {
+            "round_globally": [Decimal("33.78"), Decimal("33.79")],
+            "round_per_line": [Decimal("33.79"), Decimal("33.79")],
+        }
+        for rounding_method, expected_lines in expectations.items():
+            with self.subTest(rounding_method=rounding_method):
+                self.company.tax_calculation_rounding_method = rounding_method
+                move = self._create_rounding_move(tax, line_values)
+                move.action_post()
+                move.name = f"2999/{rounding_method}"
+                invoice_tax, total_tax, line_taxes = self._get_tax_amounts(
+                    self._create_facturae_file(move)
+                )
+                expected_total = sum(expected_lines, Decimal("0"))
+                self.assertEqual(sorted(line_taxes), expected_lines)
+                self.assertEqual(sum(line_taxes, Decimal("0")), expected_total)
+                self.assertEqual(invoice_tax, expected_total)
+                self.assertEqual(total_tax, expected_total)
 
     def test_move_rounding_with_discount(self):
         self._activate_certificate(self.certificate_password)

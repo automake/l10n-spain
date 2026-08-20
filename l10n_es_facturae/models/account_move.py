@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from markupsafe import Markup
 
-from odoo import api, fields, models, tools
+from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 from odoo.tools import html2plaintext
 
@@ -242,25 +242,84 @@ class AccountMove(models.Model):
             or "3_2"
         )
 
-    def _get_facturae_tax_info(self):
+    def _get_facturae_tax_data(self):
         self.ensure_one()
-        sign = -1 if self.move_type[:3] == "out" else 1
+        AccountTax = self.env["account.tax"]
+        base_lines, _tax_lines = self._get_rounded_base_and_tax_lines()
+
+        def grouping_function(_base_line, tax_data):
+            return tax_data["tax"] if tax_data else None
+
+        base_lines_aggregated_values = AccountTax._aggregate_base_lines_tax_details(
+            base_lines, grouping_function
+        )
+        result = {
+            "lines": {},
+            "taxes_outputs": [],
+            "taxes_withheld": [],
+            "total_tax_outputs_currency": 0.0,
+            "total_tax_outputs": 0.0,
+            "total_taxes_withheld_currency": 0.0,
+            "total_taxes_withheld": 0.0,
+        }
+
+        def prepare_tax_values(tax, values):
+            # The engine keeps withholding amounts negative. Facturae represents
+            # them in a separate node and expects their absolute tax sign there.
+            tax_sign = -1 if tax.amount < 0.0 else 1
+            return {
+                "tax": tax,
+                "base_amount_currency": values["base_amount_currency"],
+                "base_amount": values["base_amount"],
+                "tax_amount_currency": tax_sign * values["tax_amount_currency"],
+                "tax_amount": tax_sign * values["tax_amount"],
+            }
+
+        for base_line, aggregated_values in base_lines_aggregated_values:
+            line = base_line["record"]
+            # Special base lines still contribute to invoice totals, but the current
+            # Facturae generator only represents product lines under Items.
+            if line.display_type != "product":
+                continue
+            line_values = {"taxes_outputs": [], "taxes_withheld": []}
+            for tax, values in aggregated_values.items():
+                if not tax:
+                    continue
+                key = "taxes_withheld" if tax.amount < 0.0 else "taxes_outputs"
+                line_values[key].append(prepare_tax_values(tax, values))
+            result["lines"][line.id] = line_values
+
+        aggregated_values = AccountTax._aggregate_base_lines_aggregated_values(
+            base_lines_aggregated_values
+        )
+        for tax, values in aggregated_values.items():
+            if not tax:
+                continue
+            key = "taxes_withheld" if tax.amount < 0.0 else "taxes_outputs"
+            tax_values = prepare_tax_values(tax, values)
+            result[key].append(tax_values)
+            total_key = (
+                "total_taxes_withheld" if tax.amount < 0.0 else "total_tax_outputs"
+            )
+            result[f"{total_key}_currency"] += tax_values["tax_amount_currency"]
+            result[total_key] += tax_values["tax_amount"]
+        return result
+
+    def _get_facturae_tax_info(self):
+        """Compatibility adapter for extensions using the former return format."""
+        tax_data = self._get_facturae_tax_data()
         output_taxes = defaultdict(lambda: {"base": 0, "amount": 0})
         withheld_taxes = defaultdict(lambda: {"base": 0, "amount": 0})
-        for line in self.line_ids:
-            base = line.balance * sign
-            for tax in line.tax_ids:
-                tax_amount = base * tax.amount / 100
-                if self.company_id.tax_calculation_rounding_method == "round_per_line":
-                    tax_amount = tools.float_round(
-                        tax_amount, precision_rounding=self.currency_id.rounding
-                    )
-                if tools.float_compare(tax.amount, 0, precision_digits=2) >= 0:
-                    output_taxes[tax]["base"] += base
-                    output_taxes[tax]["amount"] += tax_amount
-                else:
-                    withheld_taxes[tax]["base"] += base
-                    withheld_taxes[tax]["amount"] += tax_amount
+        for values in tax_data["taxes_outputs"]:
+            output_taxes[values["tax"]] = {
+                "base": values["base_amount_currency"],
+                "amount": values["tax_amount_currency"],
+            }
+        for values in tax_data["taxes_withheld"]:
+            withheld_taxes[values["tax"]] = {
+                "base": values["base_amount_currency"],
+                "amount": -values["tax_amount_currency"],
+            }
         return output_taxes, withheld_taxes
 
     def get_facturae_hide_discount(self):
